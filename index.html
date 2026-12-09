@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-task training for MACE and NequIP</title>
+<meta name="description" content="mace_mtl and nequip_mtl: energy, force and stress losses split by configuration type and combined by Task-averaged or UPGrad training for MACE and NequIP interatomic potentials.">
+<meta name="color-scheme" content="light dark">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,600&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="style.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.body, {delimiters: [{left: '$$', right: '$$', display: true}, {left: '\\(', right: '\\)', display: false}]});"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+
+<header class="masthead">
+  <a class="wordmark" href="./">mace_mtl · nequip_mtl</a>
+  <nav aria-label="Repositories">
+    <a href="https://github.com/CNPL-POSTECH/mace_mtl">mace_mtl on GitHub</a>
+    <a href="https://github.com/CNPL-POSTECH/nequip_mtl">nequip_mtl on GitHub</a>
+  </nav>
+</header>
+
+<div class="page">
+  <aside class="contents" aria-label="Contents">
+    <p>Contents</p>
+    <ol>
+      <li><a href="#install">Install</a></li>
+      <li><a href="#data">Prepare the data</a></li>
+      <li><a href="#mace">Train with MACE</a></li>
+      <li><a href="#nequip">Train with NequIP</a></li>
+      <li><a href="#rules">Rules and options</a></li>
+      <li><a href="#method">Method</a></li>
+      <li><a href="#implementation">Implementation</a></li>
+      <li><a href="#old-names">Earlier option names</a></li>
+      <li><a href="#credits">Authors and licence</a></li>
+    </ol>
+  </aside>
+
+  <main id="main">
+    <div class="opening">
+      <h1>Energy, forces and stress as separate tasks</h1>
+      <p class="lede">Two code releases for training machine-learning interatomic potentials with one loss task per target (energy, forces, stress) and configuration type. The task gradients are combined by plain averaging (Task-averaged) or by the UPGrad dual-cone projection, which removes conflicts between tasks before the optimizer step. These are the implementations used for the training runs of the accompanying paper.</p>
+      <dl class="repos">
+        <div>
+          <dt><a href="https://github.com/CNPL-POSTECH/mace_mtl">mace_mtl</a></dt>
+          <dd>A fork of MACE 0.3.15. The rules are command-line options of <code>mace_run_train</code>: Task-averaged, UPGrad, PCGrad, fixed and lagged task weights, Laplace uncertainty weighting, and a CUDA-graph training step.</dd>
+        </div>
+        <div>
+          <dt><a href="https://github.com/CNPL-POSTECH/nequip_mtl">nequip_mtl</a></dt>
+          <dd>Lightning training modules for NequIP 0.19.2 (package <code>nequip-upgrad</code>): Default, Task-averaged and UPGrad, with EMA and CUDA graphs. NequIP itself is not modified.</dd>
+        </div>
+      </dl>
+    </div>
+
+    <section id="install" aria-labelledby="h-install">
+      <h2 id="h-install">Install</h2>
+      <h3>MACE fork</h3>
+<pre><code>git clone https://github.com/CNPL-POSTECH/mace_mtl.git
+pip install ./mace_mtl</code></pre>
+      <p>The fork installs as <code>mace-torch</code> and replaces an installed upstream MACE; <code>pip install mace-torch</code> installs upstream MACE without these options. Without the new options, training is identical to upstream MACE 0.3.15. The CUDA-graph step for per-type tasks also needs cuEquivariance (<code>--enable_cueq=True</code>).</p>
+      <h3>NequIP extension</h3>
+<pre><code>pip install nequip==0.19.2
+git clone https://github.com/CNPL-POSTECH/nequip_mtl.git
+pip install -e ./nequip_mtl</code></pre>
+      <p>NequIP is pinned to 0.19.2 because the split task-gradient engine and the CUDA-graph step use NequIP and e3nn internals. Tested with Python 3.11 and PyTorch 2.6.0. Install it in an environment without earlier development copies of the package.</p>
+    </section>
+
+    <section id="data" aria-labelledby="h-data">
+      <h2 id="h-data">Prepare the data</h2>
+      <p>Tasks are defined by the <code>config_type</code> of each frame in the extended-XYZ files (the key MACE already uses for <code>--config_type_weights</code>). Frames without a stress label are allowed: they enter only the energy and force tasks. MACE reads <code>config_type</code> directly.</p>
+      <p>NequIP cannot carry a string per frame, so the extension writes an integer id into copies of the files, together with a name-to-id map:</p>
+<pre><code>nequip-upgrad-prep --out_dir data/Nb \
+  raw/Nb/train.xyz raw/Nb/valid.xyz raw/Nb/test.xyz</code></pre>
+      <p>Run it once over all splits so that the ids agree. Frames that lack a stress label in a file where others have one get a NaN stress, which the loss treats as unlabelled.</p>
+      <p>Without curated types, cluster labels can take the place of <code>config_type</code>; the code only needs one label per frame.</p>
+    </section>
+
+    <section id="mace" aria-labelledby="h-mace">
+      <h2 id="h-mace">Train with MACE</h2>
+      <p>The settings of the paper, here for UPGrad on the Nb data of Byggmästar et al. (2020); the last two lines select the rule:</p>
+<pre><code>mace_run_train \
+  --name=Nb_upgrad --seed=1 --device=cuda \
+  --train_file=data/Nb/train.xyz \
+  --valid_file=data/Nb/valid.xyz \
+  --test_file=data/Nb/test.xyz \
+  --E0s="{41: -3.21248559}" \
+  --model=MACE --num_interactions=2 --num_channels=128 \
+  --max_L=1 --correlation=3 --r_max=6.0 \
+  --loss=stress --compute_stress=True \
+  --energy_weight=1 --forces_weight=10 --stress_weight=1 \
+  --energy_loss_norm=l1 --forces_loss_norm=l1 \
+  --stress_loss_norm=l1 \
+  --optimizer=adamw --no_amsgrad --optimizer_eps=1e-20 \
+  --weight_decay=0.0 --lr=0.01 \
+  --scheduler=ExponentialLR --lr_scheduler_gamma=0.993 \
+  --ema --ema_decay=0.99 --clip_grad=1e-3 \
+  --batch_size=10 --valid_batch_size=10 \
+  --max_num_epochs=500 --patience=100000 \
+  --default_dtype=float32 --enable_cueq=True \
+  --cuda_graph=True --snapshot_interval=50 \
+  --error_table=PerAtomRMSEstressvirials \
+  --mtl_tasks=targets_x_types --mtl_rule=upgrad \
+  --mtl_min_task_norm=1e-4 --mtl_log=True</code></pre>
+      <p><code>--E0s</code> is the isolated-atom DFT energy of the data set. For Default, drop the last two lines; for the other rules, replace them as in <a href="#rules">the table below</a>. The paper evaluated the final EMA model of epoch 500, without model selection.</p>
+      <p class="note">All flags are documented in <a href="https://github.com/CNPL-POSTECH/mace_mtl/blob/main/docs/upgrad.md">docs/upgrad.md</a>.</p>
+    </section>
+
+    <section id="nequip" aria-labelledby="h-nequip">
+      <h2 id="h-nequip">Train with NequIP</h2>
+      <p>The repository contains the three configurations of the paper's NequIP runs (<code>examples/default.yaml</code>, <code>task_averaged.yaml</code>, <code>upgrad.yaml</code>). From the repository root, with the prepared splits in <code>data/&lt;element&gt;/</code>:</p>
+<pre><code>nequip-train -cp "$PWD/examples" -cn upgrad \
+  element=Nb E0=-3.21248559 seed=1 hydra.run.dir=runs/Nb/upgrad/s1</code></pre>
+      <p>NequIP divides the loss weights by their sum, so with 1:10:1 every loss and gradient is 1/12 of the MACE value. The configurations therefore clip the gradient norm at 10<sup>−3</sup>/12. While the clip is active on every step, this constant scale leaves the AdamW update unchanged (with ε = 10<sup>−20</sup>).</p>
+      <p class="note">Module names, losses and logging are described in the <a href="https://github.com/CNPL-POSTECH/nequip_mtl#readme">nequip_mtl README</a>.</p>
+    </section>
+
+    <section id="rules" aria-labelledby="h-rules">
+      <h2 id="h-rules">Rules and options</h2>
+      <p>Each rule of the paper and how to select it. In MACE, these options replace the last two lines of the command above:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">Rule</th><th scope="col">MACE options</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Default</td><td class="flags">none</td></tr>
+            <tr><td>Task-averaged</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=mean</code></td></tr>
+            <tr><td>UPGrad</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=upgrad</code> <code>--mtl_min_task_norm=1e-4</code></td></tr>
+            <tr><td>UPGrad (targets)</td><td class="flags"><code>--mtl_tasks=targets</code> <code>--mtl_rule=upgrad</code></td></tr>
+            <tr><td>UPGrad (types)</td><td class="flags"><code>--mtl_tasks=types</code> <code>--mtl_rule=upgrad</code> <code>--mtl_min_task_norm=1e-4</code></td></tr>
+            <tr><td>PCGrad</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=pcgrad</code> <code>--mtl_min_task_norm=1e-4</code></td></tr>
+            <tr><td>Fixed task weights</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=mean</code> <code>--mtl_task_weights=weights.json</code></td></tr>
+            <tr><td>Lagged control</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=lagged</code> <code>--mtl_min_task_norm=1e-4</code></td></tr>
+            <tr><td>UW (Targets)</td><td class="flags"><code>--mtl_tasks=targets</code> <code>--mtl_rule=uw</code></td></tr>
+            <tr><td>UW (Targets × Types)</td><td class="flags"><code>--mtl_tasks=targets_x_types</code> <code>--mtl_rule=uw</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The NequIP extension implements the first three rules as training modules (<code>_target_</code> in the configuration, package <code>nequip_upgrad</code>): <code>EMADefaultLightningModule</code>, <code>EMATaskAveragedLightningModule</code> and <code>EMAUPGradLightningModule</code>. The other rules are MACE-only.</p>
+      <p>Two further options of the MACE fork: <code>--upgrad_constraint_targets=forces</code> (or <code>energy,stress</code>) restricts the UPGrad constraints to the tasks of these targets, and <code>--mtl_log=True</code> writes, for every task pair, how often the two gradients had a negative inner product. Reweighted losses, the L2 loss (<code>--*_loss_norm=l2</code>), other clip thresholds and learning rates use the usual MACE options.</p>
+    </section>
+
+    <section id="method" aria-labelledby="h-method">
+      <h2 id="h-method">Method</h2>
+      <p>Default MACE training minimises one pooled loss, \(L = w_E L_E + w_F L_F + w_\sigma L_\sigma\), with each term averaged over the whole mini-batch. Here the batch is split instead. For every configuration type \(t\) present in the batch \(\mathcal{B}\), each target gives one task (L1 form, as in the paper):</p>
+      $$\ell_{E,t} = \frac{w_E}{|\mathcal{B}_t|}\sum_{c\in\mathcal{B}_t}\frac{|\hat E_c - E_c|}{N_c},$$
+      $$\ell_{F,t} = \frac{w_F}{N_{\mathrm{at},t}}\sum_{c\in\mathcal{B}_t}\sum_{i=1}^{N_c}\lVert \hat{\mathbf F}_{c,i} - \mathbf F_{c,i}\rVert_2,$$
+      $$\ell_{\sigma,t} = \frac{w_\sigma}{9\,N_{\sigma,t}}\sum_{c\in\mathcal{B}_t} m_c\,\lVert \hat\sigma_c - \sigma_c\rVert_1 ,$$
+      <p>where \(N_c\) is the number of atoms of structure \(c\), \(N_{\mathrm{at},t}\) the number of atoms of type \(t\), \(m_c = 1\) for structures with a stress label, and \(N_{\sigma,t} = \sum_c m_c\).</p>
+
+      <div class="table-wrap">
+        <table class="tasks">
+          <caption>Tasks of one batch with four configuration types, of which only the bulk structures carry a stress label.</caption>
+          <thead>
+            <tr><th scope="col">type</th><th scope="col">energy</th><th scope="col">forces</th><th scope="col">stress</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">bulk</th><td>\(\ell_{E,\mathrm{bulk}}\)</td><td>\(\ell_{F,\mathrm{bulk}}\)</td><td>\(\ell_{\sigma,\mathrm{bulk}}\)</td></tr>
+            <tr><th scope="row">vacancy</th><td>\(\ell_{E,\mathrm{vac}}\)</td><td>\(\ell_{F,\mathrm{vac}}\)</td><td class="empty">0</td></tr>
+            <tr><th scope="row">surface</th><td>\(\ell_{E,\mathrm{surf}}\)</td><td>\(\ell_{F,\mathrm{surf}}\)</td><td class="empty">0</td></tr>
+            <tr><th scope="row">liquid</th><td>\(\ell_{E,\mathrm{liq}}\)</td><td>\(\ell_{F,\mathrm{liq}}\)</td><td class="empty">0</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>A stress task of a type without stress labels has zero loss and zero gradient. It still counts in the number \(n\) of tasks with a nonzero weight, which normalises the rules below; in the example \(n = 12\).</p>
+
+      <h3>Task-averaged</h3>
+      <p>The update is the plain mean of the task gradients \(g_m = \nabla_\theta \ell_m\). One backward pass of the averaged loss gives it:</p>
+      $$g_{\mathrm{avg}} = \frac{1}{n}\sum_{m=1}^{n} g_m .$$
+      <p>Every type present in the batch gets the same weight, whatever its number of structures or atoms.</p>
+
+      <h3>UPGrad</h3>
+      <p>Following Quinton and Rey (2024), every task gradient is projected onto the dual cone of the task gradients, \(\mathcal{C} = \{v : g_k\cdot v \ge 0 \text{ for all } k\in\mathcal{A}_\tau\}\), and the projections are averaged:</p>
+      $$\pi(g_m) = g_m + \sum_{k\in\mathcal{A}_\tau}\lambda_{mk}\, g_k,$$
+      $$\lambda_m = \arg\min_{\lambda\ge 0}\ \tfrac12\,\lambda^{\top} G\,\lambda + q_m^{\top}\lambda ,$$
+      $$g_{\mathrm{U}} = \frac{1}{n}\sum_{m=1}^{n} \pi(g_m) = \sum_{k} a_k\, g_k ,$$
+      <p>with the Gram matrix \(G_{jk} = g_j\cdot g_k\) and \(q_{mk} = g_m\cdot g_k\) over the constraint tasks. Only the small Gram matrix enters the quadratic programs, which are solved on the host with a Lawson–Hanson active-set method. The update satisfies \(g_{\mathrm{U}}\cdot g_k \ge 0\) for every constraint task, so no task is pushed uphill to first order. Without conflicts, all \(\lambda\) vanish and \(g_{\mathrm{U}} = g_{\mathrm{avg}}\).</p>
+      <p>Task gradients much smaller than the largest one, \(\lVert g_k\rVert \le \tau \max_j \lVert g_j\rVert\) (\(\tau = 10^{-4}\) in the paper), are not used as constraints; they are mostly float32 noise of forces that vanish by symmetry. They are still projected and averaged like the other tasks.</p>
+      <p>Gradient clipping, AdamW and the EMA act on \(g_{\mathrm{U}}\) as they would on the gradient of the pooled loss.</p>
+
+      <h3>Controls in the MACE fork</h3>
+      <ul>
+        <li><strong>PCGrad</strong> (Yu et al., 2020): every task gradient is projected, in a fixed task order, onto the normal plane of each constraint task it conflicts with; the results are averaged.</li>
+        <li><strong>Fixed task weights</strong>: \(\frac{1}{n}\sum_m c_m g_m\) with constant \(c_m\) from a JSON file, for example time-averaged UPGrad coefficients \(c_m = n a_m\).</li>
+        <li><strong>Lagged control</strong>: the UPGrad coefficients of each batch only update running averages, \(\bar c_{m,t} = (1-\beta)\,\bar c_{m,t-1} + \beta\, c_{m,t}\), and the step uses the averages of the previous batches, \(\frac{1}{n}\sum_m \bar c_{m,t-1}\, g_m\).</li>
+        <li><strong>Laplace uncertainty weighting</strong> (Kendall et al., 2018): the objective is \(\sum_m \big(e^{-s_m} w_m \tilde\ell_m + s_m\big)\) with the unweighted task losses \(\tilde\ell_m\), summed over the tasks that have labels in the batch and a positive loss. Each task has one learnable \(s_m\), which is not clipped and is clamped to \([-10, 10]\).</li>
+      </ul>
+    </section>
+
+    <section id="implementation" aria-labelledby="h-implementation">
+      <h2 id="h-implementation">Implementation</h2>
+      <h3>Per-type gradients in one backward pass</h3>
+      <p>Neither MACE nor NequIP passes messages between structures of a batch. The split engine therefore gives every layer one copy of its weights per configuration type in the batch, all with the same values. One backward pass per target then returns the gradients of all per-type tasks of that target exactly, instead of one backward pass per task. The rows agree with plain autograd to round-off.</p>
+      <h3>CUDA graphs</h3>
+      <p>With small batches on one GPU, a training step is limited by kernel launches. <code>--cuda_graph</code> (MACE) and the <code>cuda_graph</code> option of the NequIP modules capture the forward pass, the task losses, the task gradients and their Gram matrix as CUDA graphs:</p>
+      <ul>
+        <li>Batches are padded to buckets of atoms and edges, with one graph per bucket captured at first use. Padding atoms carry zero weight.</li>
+        <li>The UPGrad or PCGrad coefficients are computed on the host from the Gram matrix; the update is formed on the GPU.</li>
+        <li>Clipping, the optimizer step and the EMA update run eagerly, so they behave as in standard training.</li>
+        <li>Batches larger than the largest bucket fall back to the eager step of the same rule.</li>
+      </ul>
+      <p>The graph step reproduces the eager step up to floating-point round-off. GPU memory grows with the number of buckets; <code>--cuda_graph_max_edges</code> and <code>--cuda_graph_warmup=first</code> reduce it.</p>
+    </section>
+
+    <section id="old-names" aria-labelledby="h-old">
+      <h2 id="h-old">Earlier option names</h2>
+      <p>The paper's run scripts used development names such as <code>--jgp</code>, <code>--pcgrad_config_split</code>, <code>--config_split_balance</code> and <code>--jgp_merge</code> in MACE, and <code>nequip_jgp.*</code> classes in NequIP. Both releases still accept them, map them onto the names above and log one deprecation line. Options of experimental features that were not released stop with an error that names the feature. The full mapping is in the <a href="https://github.com/CNPL-POSTECH/mace_mtl/blob/main/docs/upgrad.md#earlier-option-names">MACE documentation</a> and the <a href="https://github.com/CNPL-POSTECH/nequip_mtl#old-names">NequIP README</a>.</p>
+    </section>
+
+    <section id="credits" aria-labelledby="h-credits">
+      <h2 id="h-credits">Authors and licence</h2>
+      <p>MACE is developed by the MACE developers (<a href="https://github.com/ACEsuit/mace">ACEsuit/mace</a>), NequIP by the NequIP Developers (<a href="https://github.com/mir-group/nequip">mir-group/nequip</a>). The multi-task training code, the MACE modifications and the NequIP extension are by SUNGMIN SONG (<a href="mailto:smin626@postech.ac.kr">smin626@postech.ac.kr</a>). Both releases are distributed under the MIT License with the original copyright notices.</p>
+      <p>References for the aggregation rules:</p>
+      <ul>
+        <li>P. Quinton and V. Rey, Jacobian descent for multi-objective optimization, <a href="https://arxiv.org/abs/2406.16232">arXiv:2406.16232</a> (2024).</li>
+        <li>T. Yu et al., Gradient surgery for multi-task learning, NeurIPS (2020).</li>
+        <li>A. Kendall, Y. Gal and R. Cipolla, Multi-task learning using uncertainty to weigh losses for scene geometry and semantics, CVPR (2018).</li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<footer class="colophon">
+  <span>CNPL-POSTECH</span>
+  <a href="https://github.com/CNPL-POSTECH/mace_mtl">mace_mtl</a>
+  <a href="https://github.com/CNPL-POSTECH/nequip_mtl">nequip_mtl</a>
+  <span>MIT License</span>
+</footer>
+</body>
+</html>
