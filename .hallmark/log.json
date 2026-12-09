@@ -1,3 +1,24 @@
 [
-  { "date": "2026-12-09", "macrostructure": "Long Document", "theme": "custom", "theme_axes": "light / high-contrast-serif / warm", "vibe": "academic paper, warm paper, oxblood links", "enrichment": "none", "nav": "N1a", "footer": "Ft2", "brief": "mace_mtl / nequip_mtl project page (usage-first)" }
+  {
+    "date": "2026-12-09",
+    "macrostructure": "Long Document",
+    "theme": "custom",
+    "theme_axes": "light / grotesk-sans / cool",
+    "vibe": "technical documentation, cool paper, cobalt",
+    "enrichment": "none",
+    "nav": "N1a",
+    "footer": "Ft2",
+    "brief": "mace_mtl / nequip_mtl project page, retheme away from warm-serif look"
+  },
+  {
+    "date": "2026-12-09",
+    "macrostructure": "Long Document",
+    "theme": "custom",
+    "theme_axes": "light / high-contrast-serif / warm",
+    "vibe": "academic paper, warm paper, oxblood links",
+    "enrichment": "none",
+    "nav": "N1a",
+    "footer": "Ft2",
+    "brief": "mace_mtl / nequip_mtl project page (usage-first)"
+  }
 ]
